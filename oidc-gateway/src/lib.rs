@@ -438,7 +438,6 @@ async fn handle(
             return Ok(discovery::oauth_authorization_server(&issuer));
         }
         "/.well-known/jwks.json" => return Ok(discovery::jwks().await),
-        "/version" => return Ok(version_response()),
         "/healthz" => return Ok(healthz()),
         _ => {}
     }
@@ -490,7 +489,7 @@ async fn handle(
             Ok(discovery::oauth_authorization_server(&issuer))
         }
         (&Method::GET, "/.well-known/jwks.json") => Ok(discovery::jwks().await),
-        (&Method::GET, "/version") => Ok(version_response()),
+        (&Method::GET, "/version") => handle_version(auth).await,
 
         // ── RFC 9126 Pushed Authorization Requests ──────────
         (&Method::POST, "/connect/par")
@@ -1630,8 +1629,15 @@ fn healthz() -> Response<String> {
         .unwrap()
 }
 
-/// Build info: returned by GET /version. Useful for customers integrating
-/// against a development build to correlate behaviour to a specific commit.
+/// Build info: returned by GET /version (superadmin-only outside dev mode).
+async fn handle_version(auth: Option<&str>) -> Result<Response<String>, ApiError> {
+    if !is_dev_mode() {
+        let claims = management::require_auth(auth).await?;
+        management::require_superadmin(&claims)?;
+    }
+    Ok(version_response())
+}
+
 fn version_response() -> Response<String> {
     let body = serde_json::json!({
         "name": "jetauth",
@@ -1700,7 +1706,7 @@ h1{margin:0;font-size:32px}
         .unwrap()
 }
 
-async fn readyz(_auth: Option<&str>) -> Result<Response<String>, String> {
+async fn readyz(auth: Option<&str>) -> Result<Response<String>, String> {
     let kv_started = std::time::Instant::now();
     let users_res = store::list_users().await;
     let clients_res = store::list_clients().await;
@@ -1712,30 +1718,48 @@ async fn readyz(_auth: Option<&str>) -> Result<Response<String>, String> {
     let keys_ok = keys_res.is_ok();
     let keyvalue = users_probe && clients_probe;
 
-    let status = if keyvalue && keys_ok {
+    let ok = keyvalue && keys_ok;
+    let status = if ok {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
 
-    let body = serde_json::json!({
-        "ok": status == StatusCode::OK,
-        "status": if status == StatusCode::OK { "ready" } else { "not_ready" },
-        "checks": {
-            "keyvalue": keyvalue,
-            "keys_loaded": keys_ok,
-        },
-        "errors": {
-            "users": users_res.err(),
-            "clients": clients_res.err(),
-            "keys": keys_res.err(),
-        },
-        "latency_ms": kv_latency_ms,
-    });
+    let is_superadmin = if let Some(a) = auth {
+        match management::require_auth(Some(a)).await {
+            Ok(claims) => management::require_superadmin(&claims).is_ok(),
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+
+    let body = if is_superadmin {
+        serde_json::json!({
+            "ok": ok,
+            "status": if ok { "ready" } else { "not_ready" },
+            "checks": {
+                "keyvalue": keyvalue,
+                "keys_loaded": keys_ok,
+            },
+            "errors": {
+                "users": users_res.err(),
+                "clients": clients_res.err(),
+                "keys": keys_res.err(),
+            },
+            "latency_ms": kv_latency_ms,
+        })
+    } else {
+        serde_json::json!({
+            "ok": ok,
+            "status": if ok { "ready" } else { "not_ready" },
+        })
+    };
 
     Ok(Response::builder()
         .status(status)
         .header("content-type", "application/json")
+        .header("cache-control", "no-store")
         .body(serde_json::to_string(&body).unwrap_or_default())
         .unwrap())
 }
@@ -1819,7 +1843,6 @@ async fn with_cors_and_security(
         "/.well-known/openid-configuration"
             | "/.well-known/oauth-authorization-server"
             | "/.well-known/jwks.json"
-            | "/version"
             | "/health"
             | "/healthz"
     );
